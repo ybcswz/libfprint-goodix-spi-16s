@@ -26,7 +26,7 @@ case "$MODE" in
     ;;
   t0)
     FAULT_ENV="GDIX51C0_FAULT_T0_DATA_EXHAUST_ONCE=1"
-    EXPECTED="both T0 data attempts fail, then activation attempt 2 captures T0 and matches"
+    EXPECTED="both T0 data attempts fail, then one wide reset retries bring-up inside activation attempt 1 and matches"
     NOTE="The T0 test consumes both 1 s image-data windows; keep your finger off until prompted."
     ;;
   evk)
@@ -41,7 +41,7 @@ case "$MODE" in
     ;;
   psk-budget)
     FAULT_ENV="GDIX51C0_FAULT_SYNC_ACK_EXHAUST_ONCE=post-tls-d4 GDIX51C0_FAULT_PSK_MISMATCH_ONCE=2 GDIX51C0_FAULT_T0_DATA_EXHAUST_ONCE=1"
-    EXPECTED="one pre-PSK activation failure, stale-key restoration, failed T0, a fresh bounded activation budget, then MATCH"
+    EXPECTED="one pre-PSK activation failure, stale-key restoration, failed T0, a wide-reset bring-up retry, a fresh bounded activation budget, then MATCH"
     NOTE="The compound test uses a clean terminal D4 failure before PSK recovery and rewrites only the unchanged persisted Linux key."
     ;;
   *)
@@ -87,4 +87,4 @@ fprintd-verify || true
 
 printf '\nExpected recovery: %s\n\n' "$EXPECTED"
 sudo journalctl -u fprintd -o short-precise --since "$START_TIME" |
-  grep -E 'armed one-shot|armed required-data|fault injection dropped|ACK timed out|ACK attempt|data response timed out|response wait failed|get-EVK attempt|get-evk-version required response read|image capture attempt|image read failed|T0 capture failed|mandatory post-TLS D4 failed|SSL_accept|PSK|authentication mismatch|auto-restoring|provision|reset boundary|fresh .*recovery budget|activation failed|TLS handshake complete|init calibration pass done|Chicago (verify|identify) score|error' || true
+  grep -E 'armed one-shot|armed required-data|fault injection dropped|ACK timed out|ACK attempt|data response timed out|response wait failed|get-EVK attempt|get-evk-version required response read|image capture attempt|image read failed|T0 capture failed|wide-resetting|mandatory post-TLS D4 failed|SSL_accept|PSK|authentication mismatch|auto-restoring|provision|reset boundary|fresh .*recovery budget|activation failed|TLS handshake complete|init calibration pass done|Chicago (verify|identify) score|error' || true

@@ -2303,11 +2303,43 @@ gdix51c0_keepalive_start (FpiDeviceGdix51c0 *self)
                                          self);
 }
 
+/* Both official image-data attempts can time out (no TLS appdata record 0x17)
+ * while the MCU is still wedged inside its image path.  Recognize exactly that
+ * failure so activation can recover with one wide reset instead of the
+ * slow deactivate/sleep/boot-probe ladder. */
 static gboolean
-gdix51c0_session_activate_once (FpiDeviceGdix51c0 *self, GError **error)
+gdix51c0_t0_capture_timed_out (const GError *error)
 {
-  gboolean reset_required = FALSE;
+  return error != NULL &&
+         g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CONNECTION_CLOSED) &&
+         error->message != NULL &&
+         strstr (error->message, "timed out awaiting cmd 0x17") != NULL;
+}
 
+/* In-place teardown for a mid-activation retry: unlike session_deactivate it
+ * does not pulse the reset or wait the 1 s bus-settle gap (the retry applies
+ * its own wide reset), and it must not record the suspend clock gap. */
+static void
+gdix51c0_session_abort_live (FpiDeviceGdix51c0 *self)
+{
+  gdix51c0_keepalive_stop (self);
+  g_clear_pointer (&self->listener, gdix51c0_listener_free);
+
+  if (self->tls_ready)
+    {
+      gdix51c0_tls_free (&self->tls);
+      self->tls_ready = FALSE;
+    }
+
+  self->session_desynced = FALSE;
+  gdix51c0_irq_drain (self->irq_req, self->irq_events);
+}
+
+static gboolean
+gdix51c0_session_activate_once (FpiDeviceGdix51c0 *self,
+                                guint             *t0_wide_retries_left,
+                                GError           **error)
+{
   G_DEBUG_HERE ();
 
   /* A failed controller-cycle attempt can leave the host handles torn down.
@@ -2321,45 +2353,76 @@ gdix51c0_session_activate_once (FpiDeviceGdix51c0 *self, GError **error)
 
   gdix51c0_session_reset_capture_state (self);
 
-  if (!gdix51c0_boot_probe (self, error))
-    return FALSE;
-
-  if (!gdix51c0_init_sequence (self, error))
-    return FALSE;
-
-  if (!gdix51c0_session_tls_start (self, &reset_required, error))
-    return FALSE;
-
-  if (reset_required)
+  for (guint pass = 1; ; pass++)
     {
-      g_set_error_literal (error,
-                           G_IO_ERROR,
-                           G_IO_ERROR_BUSY,
-                           "gdix51c0: PSK restoration completed; hard-reset "
-                           "activation boundary required");
-      return FALSE;
+      gboolean reset_required = FALSE;
+
+      if (!gdix51c0_boot_probe (self, error))
+        return FALSE;
+
+      if (!gdix51c0_init_sequence (self, error))
+        return FALSE;
+
+      if (!gdix51c0_session_tls_start (self, &reset_required, error))
+        return FALSE;
+
+      if (reset_required)
+        {
+          g_set_error_literal (error,
+                               G_IO_ERROR,
+                               G_IO_ERROR_BUSY,
+                               "gdix51c0: PSK restoration completed; hard-reset "
+                               "activation boundary required");
+          return FALSE;
+        }
+
+      /* Bring the async listener up only after init+TLS finished
+       * synchronously.  From here until session_deactivate, every SPI read
+       * and IRQ wait goes through the listener — no other code path may
+       * touch irq_req or call gdix51c0_spi_read directly. */
+      g_assert (self->listener == NULL);
+      gdix51c0_irq_drain (self->irq_req, self->irq_events);
+      self->listener = gdix51c0_listener_new (FP_DEVICE (self),
+                                              self->spi_fd,
+                                              self->irq_req,
+                                              self->irq_offset,
+                                              self->irq_events,
+                                              error);
+      if (!self->listener)
+        return FALSE;
+
+      if (gdix51c0_session_prime_t0 (self, error))
+        {
+          gdix51c0_keepalive_start (self);
+          return TRUE;
+        }
+
+      /* A cold T0 data timeout is a live MCU stuck in its image path, not a
+       * dead bus.  One immediate wide reset (200 ms) recovers it within the
+       * PAM window; the ordinary ladder would spend a 1 s deactivate gap and
+       * a slow boot-probe widening cycle on the same state.  Logs show the
+       * timeout can hit any ladder attempt, so the allowance belongs to the
+       * whole activation (one extra bring-up) rather than the first try. */
+      if (pass > 1 || *t0_wide_retries_left == 0 ||
+          !gdix51c0_t0_capture_timed_out (*error))
+        return FALSE;
+
+      (*t0_wide_retries_left)--;
+
+      fp_warn ("gdix51c0: cold T0 capture timed out (%s); wide-resetting the "
+               "sensor and retrying bring-up once",
+               (*error)->message);
+
+      gdix51c0_session_abort_live (self);
+      g_clear_error (error);
+
+      if (!gdix51c0_reset_pulse_ms (self->reset_req, self->reset_offset,
+                                    200, error))
+        return FALSE;
+
+      g_usleep (200000);
+      gdix51c0_irq_drain (self->irq_req, self->irq_events);
     }
-
-  /* Bring the async listener up only after init+TLS finished synchronously.
-   * From here until session_deactivate, every SPI read and IRQ wait goes
-   * through the listener — no other code path may touch irq_req or call
-   * gdix51c0_spi_read directly. */
-  g_assert (self->listener == NULL);
-  gdix51c0_irq_drain (self->irq_req, self->irq_events);
-  self->listener = gdix51c0_listener_new (FP_DEVICE (self),
-                                          self->spi_fd,
-                                          self->irq_req,
-                                          self->irq_offset,
-                                          self->irq_events,
-                                          error);
-  if (!self->listener)
-    return FALSE;
-
-  if (!gdix51c0_session_prime_t0 (self, error))
-    return FALSE;
-
-  gdix51c0_keepalive_start (self);
-  return TRUE;
 }
 
 /* A failed T0 prime leaves the MCU inside its image path; the retry loop
@@ -2393,6 +2456,7 @@ gdix51c0_session_activate_with_attempts (FpiDeviceGdix51c0 *self,
   guint controller_cycles = 0;
   guint cycle_limit = 2;
   gboolean resume_recovery = FALSE;
+  guint t0_wide_retries_left = 1;
 
   max_attempts = MAX (max_attempts, 1);
 
@@ -2521,7 +2585,7 @@ gdix51c0_session_activate_with_attempts (FpiDeviceGdix51c0 *self,
       if (gdix51c0_action_check_cancelled (self, error))
         return FALSE;
 
-      if (gdix51c0_session_activate_once (self, &local_error))
+      if (gdix51c0_session_activate_once (self, &t0_wide_retries_left, &local_error))
         return TRUE;
 
       repair_completed_now =

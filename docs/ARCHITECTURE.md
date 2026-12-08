@@ -106,6 +106,11 @@ If a full activation fails anyway (for example after resume), the driver
 widens the boot-probe reset from 10 to 50 to 200 ms, power-cycles the LPSS SPI
 controller (sysfs unbind/bind, at most twice), re-requests the IRQ line, and
 retries; when the MCU has genuinely hung, only a host restart clears it.
+A cold T0 capture whose image-data record times out is special-cased: the
+activation attempt tears the session down in place, applies a 200 ms wide
+reset, and repeats bring-up once (allowance per activation, wherever the
+timeout occurs), so recovery stays inside the PAM transaction window instead
+of paying the 1 s ladder gap first.
 It targets fprintd `v1.94.5` and is installed by default;
 `./install.sh --without-fprintd` is the explicit opt-out. Libfprint upgrades
 do not require rebasing it unless fprintd's ownership or callback lifecycle
