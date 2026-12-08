@@ -49,9 +49,12 @@ struct _FpiDeviceGdix51c0
   char                      *spi_path;
   struct gpiod_chip         *gpio_chip;
   struct gpiod_line_request *irq_req;
+  struct gpiod_line_request *reset_req;
   unsigned int               irq_offset;
   unsigned int               reset_offset;
   struct gpiod_edge_event_buffer *irq_events;
+  gint64                     deactivate_real_usec;
+  gint64                     deactivate_mono_usec;
 
   /* Async SPI listener — owns IRQ + SPI reads while a capture session is
    * active.  NULL outside of an activated session; sync helpers (boot probe,
@@ -74,10 +77,23 @@ struct _FpiDeviceGdix51c0
   GMainContext              *action_context;
   GCancellable              *action_cancellable;
 
+  /* Idle keepalive.  The MCU stops answering SPI commands after roughly
+   * three to four minutes without any bus traffic (fingerprint auth then
+   * fails at the lock screen until the host is reinitialized), so a warm
+   * session sends a harmless NOP well before that window closes. */
+  GThread                   *keepalive_thread;
+  gint                       keepalive_stop;    /* atomic */
+  gint                       action_active;     /* atomic */
+
   guint8                     fdt_down_regs[12];
   guint16                    fdt_down_sample[6];
   gboolean                   fdt_down_sample_valid;
   gboolean                   require_lift_gap;
+  /* Whether the running verify/identify action already got a finger frame.
+   * A cancellation before this point leaves the MCU idle (only the FDT wait
+   * was in flight), so the warm TLS session can be kept instead of paying
+   * for a cold bring-up on the next claim. */
+  gboolean                   action_finger_seen;
 
   /* Live-measured no-finger FDT baseline (per zone), refreshed from every
    * zero-touch FDT-down response.  Windows (gf_get_fdtbase -> gfFDTDownbase)
@@ -234,6 +250,7 @@ static gboolean gdix51c0_action_check_cancelled (FpiDeviceGdix51c0 *self,
 static gboolean gdix51c0_session_activate (FpiDeviceGdix51c0 *self,
                                            GError           **error);
 static void     gdix51c0_session_deactivate (FpiDeviceGdix51c0 *self);
+static void     gdix51c0_keepalive_stop (FpiDeviceGdix51c0 *self);
 static void     gdix51c0_baseline_load (FpiDeviceGdix51c0 *self);
 static void     gdix51c0_baseline_save (FpiDeviceGdix51c0 *self);
 static void     gdix51c0_baseline_adopt_and_save (
@@ -334,6 +351,14 @@ gdix51c0_request_line (struct gpiod_chip   *chip,
     gpiod_line_settings_set_output_value (settings,
                                           initial_high ? GPIOD_LINE_VALUE_ACTIVE
                                                        : GPIOD_LINE_VALUE_INACTIVE);
+  else
+    {
+      /* pinctrl-intel leaves both sensor pads unbias'd, and the MCU tri-states
+       * IRQ 321 outside a command exchange: the floating pad reads ~1.2 kHz of
+       * spurious edges, which the ACK waits mistake for MCU activity.  The MCU
+       * drives the line push-pull (idle low), so a pull-down is safe. */
+      gpiod_line_settings_set_bias (settings, GPIOD_LINE_BIAS_PULL_DOWN);
+    }
   if (want_edges)
     gpiod_line_settings_set_edge_detection (settings, GPIOD_LINE_EDGE_BOTH);
 
@@ -368,38 +393,71 @@ gdix51c0_open_gpios (FpiDeviceGdix51c0 *self, GError **err)
   self->irq_offset   = gdix51c0_env_int (GDIX51C0_ENV_IRQ_LINE,   GDIX51C0_DEFAULT_IRQ_LINE);
   self->reset_offset = gdix51c0_env_int (GDIX51C0_ENV_RESET_LINE, GDIX51C0_DEFAULT_RESET_LINE);
 
-  self->gpio_chip = gpiod_chip_open (chip_path);
   if (!self->gpio_chip)
     {
-      g_set_error (err, G_IO_ERROR, g_io_error_from_errno (errno),
-                   "gdix51c0: open gpiochip %s failed", chip_path);
-      return FALSE;
+      self->gpio_chip = gpiod_chip_open (chip_path);
+      if (!self->gpio_chip)
+        {
+          g_set_error (err, G_IO_ERROR, g_io_error_from_errno (errno),
+                       "gdix51c0: open gpiochip %s failed", chip_path);
+          return FALSE;
+        }
     }
 
-  self->irq_req = gdix51c0_request_line (self->gpio_chip, self->irq_offset,
-                                      GPIOD_LINE_DIRECTION_INPUT, 0,
-                                      TRUE /* edges */,
-                                      "gdix51c0-irq", err);
   if (!self->irq_req)
-    return FALSE;
+    {
+      /* Re-requesting right after close_gpios() can land before the kernel has
+       * finished retiring the previous request, so retry briefly instead of
+       * failing the whole activation ladder on a transient EBUSY. */
+      for (guint attempt = 0; attempt < 10 && !self->irq_req; attempt++)
+        {
+          if (attempt > 0)
+            {
+              g_clear_error (err);
+              g_usleep (50000);
+            }
+          self->irq_req = gdix51c0_request_line (self->gpio_chip,
+                                                 self->irq_offset,
+                                                 GPIOD_LINE_DIRECTION_INPUT, 0,
+                                                 TRUE /* edges */,
+                                                 "gdix51c0-irq", err);
+        }
+      if (!self->irq_req)
+        return FALSE;
+    }
 
   /* Buffer up to 16 pending edges; we typically expect 2-4 per cmd. */
-  self->irq_events = gpiod_edge_event_buffer_new (16);
   if (!self->irq_events)
     {
-      g_set_error_literal (err, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "gdix51c0: alloc edge event buffer failed");
-      return FALSE;
+      self->irq_events = gpiod_edge_event_buffer_new (16);
+      if (!self->irq_events)
+        {
+          g_set_error_literal (err, G_IO_ERROR, G_IO_ERROR_FAILED,
+                               "gdix51c0: alloc edge event buffer failed");
+          g_clear_pointer (&self->irq_req, gpiod_line_request_release);
+          return FALSE;
+        }
     }
 
-  /* Reset line is opened on-demand inside reset_pulse — see comment
-   * there for why we don't keep a persistent OUTPUT request. */
+  /* Keep the reset line requested for the whole process: the pad has no
+   * usable bias, so releasing it leaves the line floating. */
+  if (!self->reset_req)
+    {
+      self->reset_req = gdix51c0_reset_line_open (self->gpio_chip,
+                                                  self->reset_offset, err);
+      if (!self->reset_req)
+        return FALSE;
+    }
+
   return TRUE;
 }
 
 static void
 gdix51c0_close_gpios (FpiDeviceGdix51c0 *self)
 {
+  /* reset_req is intentionally retained: it keeps the MCU reset line
+   * driven low through device close (and the following suspend) instead
+   * of leaving it floating. */
   g_clear_pointer (&self->irq_req,    gpiod_line_request_release);
   g_clear_pointer (&self->irq_events, gpiod_edge_event_buffer_free);
   g_clear_pointer (&self->gpio_chip,  gpiod_chip_close);
@@ -435,6 +493,7 @@ gdix51c0_open_complete_main (gpointer user_data)
     {
       /* The activation loop has already reset every failed session. Release
        * the host handles so a later Claim can retry open from a clean state. */
+      gdix51c0_keepalive_stop (self);
       g_clear_pointer (&self->listener, gdix51c0_listener_free);
       if (self->tls_ready)
         {
@@ -780,6 +839,8 @@ gdix51c0_close (FpDevice *dev)
 
   G_DEBUG_HERE ();
 
+  gdix51c0_keepalive_stop (self);
+
   /* Defensive: if a session never got cleanly deactivated, the listener is
    * still running.  Stop it first so we don't release the IRQ line out from
    * underneath the reader thread. */
@@ -802,6 +863,9 @@ gdix51c0_close (FpDevice *dev)
     }
   gdix51c0_close_gpios (self);
 
+  self->deactivate_real_usec = g_get_real_time ();
+  self->deactivate_mono_usec = g_get_monotonic_time ();
+
   fpi_device_close_complete (dev, NULL);
 }
 
@@ -815,14 +879,35 @@ gdix51c0_boot_probe (FpiDeviceGdix51c0 *self, GError **error)
     .irq_events = self->irq_events,
   };
 
-  gdix51c0_irq_drain (self->irq_req, self->irq_events);
-  if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
-    return FALSE;
+  /* A sensor released after a long idle can sit in a deeper sleep state that
+   * the 10 ms bring-up pulse no longer wakes; the MCU then never emits its
+   * boot pulse.  Widen the reset assertion on retry before failing the whole
+   * activation attempt. */
+  static const guint reset_widths_ms[] = { 10, 50, 200 };
+  g_autoptr(GError) rise_error = NULL;
 
-  if (!gdix51c0_irq_wait (self->irq_req, self->irq_events, TRUE,
-                       self->irq_offset, GDIX51C0_BOOT_TIMEOUT_USEC,
-                       "boot-rise", error))
-    return FALSE;
+  for (gsize width = 0; ; width++)
+    {
+      g_clear_error (&rise_error);
+      gdix51c0_irq_drain (self->irq_req, self->irq_events);
+      if (!gdix51c0_reset_pulse_ms (self->reset_req, self->reset_offset,
+                                    reset_widths_ms[width], error))
+        return FALSE;
+
+      if (gdix51c0_irq_wait (self->irq_req, self->irq_events, TRUE,
+                             self->irq_offset, GDIX51C0_BOOT_TIMEOUT_USEC,
+                             "boot-rise", &rise_error))
+        break;
+      if (width + 1 == G_N_ELEMENTS (reset_widths_ms))
+        {
+          g_propagate_error (error, g_steal_pointer (&rise_error));
+          return FALSE;
+        }
+      fp_warn ("gdix51c0: boot probe got no MCU pulse after a %u ms reset; "
+               "retrying with %u ms", reset_widths_ms[width],
+               reset_widths_ms[width + 1]);
+    }
+
   if (!gdix51c0_irq_wait (self->irq_req, self->irq_events, FALSE,
                        self->irq_offset, GDIX51C0_BOOT_TIMEOUT_USEC,
                        "boot-fall", error))
@@ -952,7 +1037,7 @@ gdix51c0_init_sequence (FpiDeviceGdix51c0 *self, GError **error)
       fp_warn ("gdix51c0: get-EVK attempt %u/3 failed (%s); hard reset and "
                "500 ms retry like Windows",
                evk_attempt, evk_error ? evk_error->message : "?");
-      if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
+      if (!gdix51c0_reset_pulse (self->reset_req, self->reset_offset, error))
         return FALSE;
       g_usleep (500000);
       gdix51c0_irq_drain (self->irq_req, self->irq_events);
@@ -2137,12 +2222,102 @@ gdix51c0_baseline_save (FpiDeviceGdix51c0 *self)
            GDIX51C0_BASELINE_PATH);
 }
 
+static guint
+gdix51c0_keepalive_interval_sec (void)
+{
+  gint64 seconds = gdix51c0_env_int ("GDIX51C0_KEEPALIVE_SEC", 60);
+
+  return seconds > 0 ? (guint) seconds : 0;
+}
+
+static gpointer
+gdix51c0_keepalive_thread_main (gpointer user_data)
+{
+  FpiDeviceGdix51c0 *self = user_data;
+  const guint interval = gdix51c0_keepalive_interval_sec ();
+  gint64 next = g_get_monotonic_time () + (gint64) interval * G_USEC_PER_SEC;
+
+  while (!g_atomic_int_get (&self->keepalive_stop))
+    {
+      guint8 reg_data[GOODIX_COMMAND_REGISTER_PAYLOAD_SIZE];
+      guint8 reg_packet[GOODIX_COMMAND_REGISTER_PAYLOAD_SIZE +
+                        GOODIX_WIRE_COMMAND_OVERHEAD];
+      gsize reg_len = 0;
+      gsize resp_len = 0;
+      g_autofree guint8 *resp = NULL;
+      g_autoptr(GError) error = NULL;
+
+      g_usleep (200 * 1000);
+
+      if (g_get_monotonic_time () < next)
+        continue;
+      next = g_get_monotonic_time () + (gint64) interval * G_USEC_PER_SEC;
+
+      if (g_atomic_int_get (&self->action_active) ||
+          g_atomic_int_get (&self->keepalive_stop) ||
+          !self->listener || !self->tls_ready)
+        continue;
+
+      /* A real transaction, not a NOP: the firmware must process the
+       * command for this to count as activity.  Reading register zero is
+       * read-only and was already issued during bring-up. */
+      goodix_command_encode_register_read (0, 4, reg_data);
+      if (!goodix_wire_encode_command (GOODIX_COMMAND_READ_SENSOR_REGISTER,
+                                       reg_data, sizeof (reg_data),
+                                       reg_packet, sizeof (reg_packet),
+                                       &reg_len))
+        continue;
+
+      resp = gdix51c0_listener_command (self->listener, reg_packet, reg_len,
+                                        GOODIX_COMMAND_READ_SENSOR_REGISTER,
+                                        200000, &resp_len,
+                                        "keepalive-chipid", &error);
+      if (!resp)
+        fp_dbg ("gdix51c0: keepalive chip-id read failed: %s",
+                error ? error->message : "?");
+    }
+
+  return NULL;
+}
+
+static void
+gdix51c0_keepalive_stop (FpiDeviceGdix51c0 *self)
+{
+  if (!self->keepalive_thread)
+    return;
+
+  g_atomic_int_set (&self->keepalive_stop, 1);
+  g_thread_join (self->keepalive_thread);
+  self->keepalive_thread = NULL;
+}
+
+static void
+gdix51c0_keepalive_start (FpiDeviceGdix51c0 *self)
+{
+  if (self->keepalive_thread || gdix51c0_keepalive_interval_sec () == 0)
+    return;
+
+  g_atomic_int_set (&self->keepalive_stop, 0);
+  self->keepalive_thread = g_thread_new ("gdix51c0-keepalive",
+                                         gdix51c0_keepalive_thread_main,
+                                         self);
+}
+
 static gboolean
 gdix51c0_session_activate_once (FpiDeviceGdix51c0 *self, GError **error)
 {
   gboolean reset_required = FALSE;
 
   G_DEBUG_HERE ();
+
+  /* A failed controller-cycle attempt can leave the host handles torn down.
+   * Rebuild them here so the retry ladder gets a real attempt instead of
+   * burning its budget on "IRQ line is closed". */
+  if (self->spi_fd < 0 && !gdix51c0_spi_open (self, error))
+    return FALSE;
+  if ((!self->irq_req || !self->reset_req) &&
+      !gdix51c0_open_gpios (self, error))
+    return FALSE;
 
   gdix51c0_session_reset_capture_state (self);
 
@@ -2183,6 +2358,7 @@ gdix51c0_session_activate_once (FpiDeviceGdix51c0 *self, GError **error)
   if (!gdix51c0_session_prime_t0 (self, error))
     return FALSE;
 
+  gdix51c0_keepalive_start (self);
   return TRUE;
 }
 
@@ -2214,9 +2390,94 @@ gdix51c0_session_activate_with_attempts (FpiDeviceGdix51c0 *self,
 {
   guint failures = 0;
   gboolean repair_budget_granted = FALSE;
-  gboolean controller_power_cycled = FALSE;
+  guint controller_cycles = 0;
+  guint cycle_limit = 2;
+  gboolean resume_recovery = FALSE;
 
   max_attempts = MAX (max_attempts, 1);
+
+  /* After s2idle the LPSS bus side is the part that comes back wedged; doing
+   * the controller power-cycle up front turns a ~25 s post-resume failure
+   * ladder into a couple of seconds.  fprintd marks its resume reopen with
+   * GDIX51C0_POST_RESUME; the clock-gap fallback below covers opens that
+   * bypass that path (CLOCK_MONOTONIC stops during suspend, the RTC does
+   * not). */
+  if (g_getenv ("GDIX51C0_POST_RESUME") != NULL)
+    {
+      g_autoptr(GError) cycle_error = NULL;
+
+      /* Consume the marker here: any follow-up activation in the same open
+       * (claim retry, capture restart) must not cycle the bus again — the
+       * line requests are live by then and the rebind would fail EBUSY. */
+      g_unsetenv ("GDIX51C0_POST_RESUME");
+
+      /* close() before suspend already recorded the resume gap; this branch
+       * supersedes the clock-gap fallback, so drop the stale marker or the
+       * first action after the reopen cycles the controller a second time
+       * and tears down the session that just came up. */
+      self->deactivate_real_usec = 0;
+      self->deactivate_mono_usec = 0;
+
+      resume_recovery = TRUE;
+
+      fp_warn ("gdix51c0: reopening after system suspend; power-cycling the "
+               "SPI controller before the first attempt");
+      if (!gdix51c0_spi_controller_power_cycle (self, &cycle_error))
+        {
+          g_autoptr(GError) reopen_error = NULL;
+
+          fp_warn ("gdix51c0: post-resume SPI controller cycle failed: %s",
+                   cycle_error ? cycle_error->message : "?");
+          /* The cycle tears down the handles before rebinding; if it dies
+           * midway, restore them or every later attempt reports
+           * "IRQ line is closed". */
+          if (self->spi_fd < 0)
+            gdix51c0_spi_open (self, &reopen_error);
+          if (!self->irq_req)
+            gdix51c0_open_gpios (self, &reopen_error);
+        }
+      else
+        {
+          /* The MCU is wedged too, and the 10 ms boot-probe pulse is not
+           * enough right after the bus returns: give it one wide reset and
+           * let it settle before the first command exchange. */
+          gdix51c0_reset_pulse_ms (self->reset_req, self->reset_offset,
+                                   200, NULL);
+          g_usleep (1500000);
+          gdix51c0_irq_drain (self->irq_req, self->irq_events);
+        }
+    }
+  else if (self->deactivate_real_usec > 0)
+    {
+      gint64 real_gap = g_get_real_time () - self->deactivate_real_usec;
+      gint64 mono_gap = g_get_monotonic_time () - self->deactivate_mono_usec;
+
+      self->deactivate_real_usec = 0;
+      if (real_gap - mono_gap > 5 * G_USEC_PER_SEC)
+        {
+          g_autoptr(GError) cycle_error = NULL;
+
+          resume_recovery = TRUE;
+          fp_warn ("gdix51c0: reopening after system suspend; power-cycling the "
+                   "SPI controller before the first attempt");
+          if (!gdix51c0_spi_controller_power_cycle (self, &cycle_error))
+            fp_warn ("gdix51c0: post-resume SPI controller cycle failed: %s",
+                     cycle_error ? cycle_error->message : "?");
+        }
+    }
+
+  if (resume_recovery)
+    {
+      /* sd-bus gives the lock screen's Claim a 25 s default timeout, so a
+       * ~30 s ladder means the fingerprint option never appears.  Escalate
+       * to a fresh controller cycle after two attempts instead of four; the
+       * MCU becomes responsive again only after a couple of bus power
+       * cycles, and the third is what usually lands inside the window. */
+      max_attempts = MIN (max_attempts, 2);
+      cycle_limit = 3;
+      fp_warn ("gdix51c0: post-resume recovery bounded to %u attempts per "
+               "controller cycle (up to %u cycles)", max_attempts, cycle_limit);
+    }
 
   if (self->tls_ready)
     {
@@ -2242,7 +2503,10 @@ gdix51c0_session_activate_with_attempts (FpiDeviceGdix51c0 *self,
       else
         {
           if (gdix51c0_reuse_or_fallback_to_reinit (self))
-            return TRUE;
+            {
+              gdix51c0_keepalive_start (self);
+              return TRUE;
+            }
         }
     }
 
@@ -2290,21 +2554,27 @@ gdix51c0_session_activate_with_attempts (FpiDeviceGdix51c0 *self,
 
       if (failures == max_attempts)
         {
-          if (!controller_power_cycled &&
+          /* A wedged LPSS controller sometimes needs more than one unbind/
+           * bind round before the MCU answers again; observed recovery
+           * took two cycles.  Bound the escalation so a dead sensor cannot
+           * loop forever. */
+          if (controller_cycles < cycle_limit &&
               !gdix51c0_action_check_cancelled (self, error))
             {
               g_autoptr(GError) cycle_error = NULL;
 
-              controller_power_cycled = TRUE;
+              controller_cycles++;
               fp_warn ("gdix51c0: activation exhausted %u attempts (%s); "
-                       "power-cycling the SPI controller and retrying",
+                       "power-cycling the SPI controller (%u/%u) and retrying",
                        max_attempts,
-                       local_error ? local_error->message : "?");
+                       local_error ? local_error->message : "?",
+                       controller_cycles,
+                       cycle_limit);
               if (gdix51c0_spi_controller_power_cycle (self, &cycle_error))
                 {
                   g_clear_error (&local_error);
                   failures = 0;
-                  max_attempts = 4;
+                  max_attempts = resume_recovery ? 2 : 4;
                   continue;
                 }
               fp_warn ("gdix51c0: SPI controller recovery failed: %s",
@@ -2352,6 +2622,10 @@ gdix51c0_session_deactivate (FpiDeviceGdix51c0 *self)
 {
   G_DEBUG_HERE ();
 
+  /* The keepalive thread writes through the listener; it must be joined
+   * before the listener is freed. */
+  gdix51c0_keepalive_stop (self);
+
   /* Stop the async listener BEFORE touching TLS / reset / SPI directly: the
    * listener's reader thread may currently hold the SPI mutex and we must not
    * race it for the IRQ line. */
@@ -2367,11 +2641,11 @@ gdix51c0_session_deactivate (FpiDeviceGdix51c0 *self)
 
   gdix51c0_irq_drain (self->irq_req, self->irq_events);
 
-  if (self->gpio_chip)
+  if (self->reset_req)
     {
       g_autoptr(GError) error = NULL;
 
-      if (!gdix51c0_reset_pulse (self->gpio_chip,
+      if (!gdix51c0_reset_pulse (self->reset_req,
                                  self->reset_offset,
                                  &error))
         {
@@ -2387,6 +2661,9 @@ gdix51c0_session_deactivate (FpiDeviceGdix51c0 *self)
 
       gdix51c0_irq_drain (self->irq_req, self->irq_events);
     }
+
+  self->deactivate_real_usec = g_get_real_time ();
+  self->deactivate_mono_usec = g_get_monotonic_time ();
 }
 
 
@@ -3897,6 +4174,9 @@ gdix51c0_capture_one_raw16 (FpiDeviceGdix51c0 *self, GError **error)
 
               gdix51c0_session_deactivate (self);
 
+              /* activate() writes its own error here; the slot still holds the
+               * capture error we just logged. */
+              g_clear_error (&local_error);
               if (!gdix51c0_session_activate (self, &local_error))
                 {
                   g_propagate_error (error, g_steal_pointer (&local_error));
@@ -3911,6 +4191,7 @@ gdix51c0_capture_one_raw16 (FpiDeviceGdix51c0 *self, GError **error)
           return NULL;
         }
 
+      self->action_finger_seen = TRUE;
       gdix51c0_report_finger_status_on_main (self, FP_FINGER_STATUS_PRESENT);
 
       raw = gdix51c0_capture_image_raw (self, GDIX51C0_CMD_IMAGE_T1, FALSE, &local_error);
@@ -3924,6 +4205,9 @@ gdix51c0_capture_one_raw16 (FpiDeviceGdix51c0 *self, GError **error)
 
               gdix51c0_session_deactivate (self);
 
+              /* activate() writes its own error here; the slot still holds the
+               * capture error we just logged. */
+              g_clear_error (&local_error);
               if (!gdix51c0_session_activate (self, &local_error))
                 {
                   g_propagate_error (error, g_steal_pointer (&local_error));
@@ -4255,6 +4539,7 @@ gdix51c0_verify_or_identify (FpDevice            *dev,
   gboolean transient_failure = FALSE;
   gboolean lift_cleanup_ok = TRUE;
   gboolean finger_timeout = FALSE;
+  gboolean cancelled_before_finger = FALSE;
   guint session_restarts = 0;
   FpiMatchResult final_verify_result = FPI_MATCH_FAIL;
   FpPrint *final_identify_match = NULL;
@@ -4265,6 +4550,7 @@ gdix51c0_verify_or_identify (FpDevice            *dev,
   GoodixChicagoRuntimeReject last_reject =
     GOODIX_CHICAGO_RUNTIME_REJECT_NONE;
 
+  self->action_finger_seen = FALSE;
   if (!gdix51c0_session_activate (self, &error))
     goto out;
   if (!self->chicago_preprocessor || !self->chicago_calibration ||
@@ -4523,9 +4809,27 @@ out:
    * slow, failure-prone cold bring-up. */
   finger_timeout = error && error->message &&
     strstr (error->message, "no finger detected within timeout");
-  if ((error && !finger_timeout) || self->session_desynced || !lift_cleanup_ok)
+
+  /* A cancellation that arrived before any finger frame leaves the MCU idle:
+   * the FDT wait is the only transaction in flight and the next FDT arm
+   * drains its stale reply.  Keep the warm TLS session; the cancellation
+   * already flagged session_desynced, and honouring that here sends the next
+   * claim through a cold bring-up that routinely overruns the lock screen's
+   * PAM timeout. */
+  cancelled_before_finger =
+    !self->action_finger_seen && self->tls_ready && error &&
+    g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  if (cancelled_before_finger)
+    {
+      self->session_desynced = FALSE;
+      fp_dbg ("gdix51c0: action cancelled before finger; keeping warm TLS session");
+      gdix51c0_report_finger_status_on_main (self, FP_FINGER_STATUS_NONE);
+    }
+
+  if (!cancelled_before_finger &&
+      ((error && !finger_timeout) || self->session_desynced || !lift_cleanup_ok))
     gdix51c0_session_deactivate (self);
-  else if (!reported_match)
+  else if (!reported_match && !cancelled_before_finger)
     fp_dbg ("gdix51c0: keeping TLS session active after %s",
             finger_timeout ? "finger timeout" : "clean no-match");
 
@@ -4591,6 +4895,8 @@ gdix51c0_action_thread (gpointer user_data)
   FpDevice *dev = action->dev;
   FpiDeviceGdix51c0 *self = FPI_DEVICE_GDIX51C0 (dev);
 
+  g_atomic_int_set (&self->action_active, 1);
+
   switch (action->kind)
     {
     case GDIX51C0_ACTION_ENROLL:
@@ -4606,6 +4912,7 @@ gdix51c0_action_thread (gpointer user_data)
       break;
     }
 
+  g_atomic_int_set (&self->action_active, 0);
   g_clear_pointer (&self->action_context, g_main_context_unref);
   g_clear_object (&self->action_cancellable);
   fp_dbg ("gdix51c0: action thread exited");
@@ -4749,6 +5056,7 @@ fpi_device_gdix51c0_finalize (GObject *gobject)
   FpiDeviceGdix51c0 *self = FPI_DEVICE_GDIX51C0 (gobject);
 
   gdix51c0_session_deactivate (self);
+  g_clear_pointer (&self->reset_req, gpiod_line_request_release);
   g_clear_pointer (&self->spi_path, g_free);
   g_clear_pointer (&self->action_context, g_main_context_unref);
   g_clear_object (&self->action_cancellable);

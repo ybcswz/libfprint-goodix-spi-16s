@@ -87,15 +87,25 @@ prepares TLS and T0 during enumeration, retains a clean session across
 Claim/Release, closes it for suspend, and prewarms it again after resume. The
 warm path runs the normal no-finger T0 calibration pass, but does not arm
 FDT-down, wait for a finger, or invoke matching; those remain inside an
-authorized action. Keeping the sensor warm is time-limited: the installed
-drop-in sets `FPRINTD_WARM_IDLE_SECONDS=300`, because an open session that
-stays idle for roughly twenty minutes leaves the MCU answering nothing (and
-the LPSS SPI controller wedged) until the host is reinitialized. After the
-idle close the next Claim runs the same cold boot-probe path as a reboot.
-If a full activation still fails, the driver power-cycles the LPSS SPI
-controller (sysfs unbind/bind), re-requests the IRQ line, and retries the
-activation once: after a long stall the controller can wedge so that the MCU
-reset line has no effect, and only a controller power cycle restores the bus.
+authorized action. The MCU stops answering SPI commands after roughly three
+to four minutes of bus silence (measured 2026-11-24: continuous traffic stayed
+responsive for five minutes, while three minutes idle made every boot probe,
+GPIO reset and controller rebind fail until the host was restarted). A warm
+session therefore reads the chip-id register every 60 s
+(`GDIX51C0_KEEPALIVE_SEC`, 0 disables it) while no action is running: a real
+transaction the firmware must process, not a NOP it can ignore.  The installed
+drop-in sets
+`FPRINTD_WARM_IDLE_SECONDS=0` so fprintd never recycles a healthy session into
+the failure-prone cold open. The keepalive is bound to the listener lifetime:
+it is started after TLS+T0 priming and joined before the listener is freed.
+Suspend still closes the session, so resume runs the cold boot-probe path.
+fprintd marks its post-resume reopen with `GDIX51C0_POST_RESUME`; the driver
+consumes the marker on the first activation, so later actions in the same open
+(claim retries, capture restarts) never power-cycle the live bus again.
+If a full activation fails anyway (for example after resume), the driver
+widens the boot-probe reset from 10 to 50 to 200 ms, power-cycles the LPSS SPI
+controller (sysfs unbind/bind, at most twice), re-requests the IRQ line, and
+retries; when the MCU has genuinely hung, only a host restart clears it.
 It targets fprintd `v1.94.5` and is installed by default;
 `./install.sh --without-fprintd` is the explicit opt-out. Libfprint upgrades
 do not require rebasing it unless fprintd's ownership or callback lifecycle

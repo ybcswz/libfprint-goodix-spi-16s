@@ -16,9 +16,10 @@ LIBFPRINT_INSTALL_DIR="${LIBFPRINT_INSTALL_DIR:-$PROJECT_INSTALL_ROOT/libfprint}
 DROPIN_DIR="${FPRINTD_DROPIN_DIR:-/etc/systemd/system/fprintd.service.d}"
 DROPIN="${FPRINTD_DROPIN:-$DROPIN_DIR/30-goodix-spi-adaptive.conf}"
 RESTART="${FPRINTD_RESTART:-1}"
-# A long-lived warm session leaves the MCU answering nothing; close it well
-# before the observed ~20-minute stall so the next Claim cold-boots instead.
-WARM_IDLE_SECONDS="${FPRINTD_WARM_IDLE_SECONDS:-300}"
+# The driver now keeps the warm session alive with a periodic NOP, so the
+# idle close is off: a cold reopen after the MCU has gone quiet is the
+# expensive, failure-prone path.  Set this only to force session recycling.
+WARM_IDLE_SECONDS="${FPRINTD_WARM_IDLE_SECONDS:-0}"
 
 case "$WARM_IDLE_SECONDS" in
   ''|*[!0-9]*)

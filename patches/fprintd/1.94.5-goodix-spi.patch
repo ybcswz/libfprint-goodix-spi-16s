@@ -1,5 +1,5 @@
 diff --git a/src/device.c b/src/device.c
-index 4de4a10..b5f8ac6 100644
+index 4de4a10..cc60bf7 100644
 --- a/src/device.c
 +++ b/src/device.c
 @@ -113,14 +113,22 @@ typedef struct
@@ -58,7 +58,7 @@ index 4de4a10..b5f8ac6 100644
  
    g_signal_connect (device, "g-authorize-method",
                      G_CALLBACK (action_authorization_handler),
-@@ -466,7 +485,130 @@ fprint_device_init (FprintDevice *device)
+@@ -466,7 +485,169 @@ fprint_device_init (FprintDevice *device)
  FprintDevice *
  fprint_device_new (FpDevice *dev)
  {
@@ -114,6 +114,45 @@ index 4de4a10..b5f8ac6 100644
 +    fprint_device_warm_idle_arm (rdev);
 +
 +  return opened;
++}
++
++static void
++warm_open_async_cb (GObject      *source_obj,
++                    GAsyncResult *res,
++                    gpointer      user_data)
++{
++  FprintDevice *rdev = user_data;
++  FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
++  g_autoptr(GError) error = NULL;
++
++  priv->current_action = ACTION_NONE;
++  if (!fp_device_open_finish (FP_DEVICE (source_obj), res, &error))
++    g_warning ("Could not prewarm fingerprint device: %s",
++               error ? error->message : "unknown error");
++  else
++    {
++      g_message ("Prewarmed fingerprint device using driver %s",
++                 fp_device_get_driver (priv->dev));
++      fprint_device_warm_idle_arm (rdev);
++    }
++
++  g_object_unref (rdev);
++}
++
++/* Startup must not block on the prewarm: a cold boot can spend 20-60 s in
++ * driver retries, and during that window the daemon has not reported ready,
++ * which delays every gdm password prompt behind it. */
++void
++fprint_device_warm_open_async (FprintDevice *rdev)
++{
++  FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
++
++  if (!priv->keep_warm || fp_device_is_open (priv->dev))
++    return;
++
++  g_debug ("Prewarming fingerprint driver %s", fp_device_get_driver (priv->dev));
++  priv->current_action = ACTION_OPEN;
++  fp_device_open (priv->dev, NULL, warm_open_async_cb, g_object_ref (rdev));
 +}
 +
 +/* The warm session itself is reliable once the driver stops forcing a hard
@@ -190,7 +229,7 @@ index 4de4a10..b5f8ac6 100644
  }
  
  guint32
-@@ -507,6 +649,72 @@ resume_cb (GObject      *source_obj,
+@@ -507,6 +688,73 @@ resume_cb (GObject      *source_obj,
      g_task_return_boolean (task, TRUE);
  }
  
@@ -229,6 +268,7 @@ index 4de4a10..b5f8ac6 100644
 +  g_autoptr(GDBusMethodInvocation) invocation = NULL;
 +
 +  priv->current_action = ACTION_NONE;
++  g_unsetenv ("GDIX51C0_POST_RESUME");
 +  if (!fp_device_open_finish (FP_DEVICE (source_obj), res, &error))
 +    {
 +      session = session_data_get (priv);
@@ -263,7 +303,7 @@ index 4de4a10..b5f8ac6 100644
  void
  fprint_device_suspend (FprintDevice       *rdev,
                         GAsyncReadyCallback callback,
-@@ -518,6 +726,20 @@ fprint_device_suspend (FprintDevice       *rdev,
+@@ -518,6 +766,20 @@ fprint_device_suspend (FprintDevice       *rdev,
    /* Just forward to libfprint. */
  
    task = g_task_new (rdev, NULL, callback, user_data);
@@ -284,26 +324,38 @@ index 4de4a10..b5f8ac6 100644
    fp_device_suspend (priv->dev, NULL, suspend_cb, task);
  }
  
-@@ -532,6 +754,18 @@ fprint_device_resume (FprintDevice       *rdev,
+@@ -532,6 +794,30 @@ fprint_device_resume (FprintDevice       *rdev,
    /* Just forward to libfprint. */
  
    task = g_task_new (rdev, NULL, callback, user_data);
++
++  if (priv->keep_warm && priv->current_action == ACTION_NONE &&
++      fp_device_is_open (priv->dev))
++    {
++      /* The sensor does not survive s2idle untouched, so coming back with
++       * the old handle only hides the dead MCU from the next Claim.  Recycle
++       * the session and let the driver's post-resume path recover the bus. */
++      g_message ("Recycling warm fingerprint device after resume");
++      priv->current_action = ACTION_CLOSE;
++      if (!fp_device_close_sync (priv->dev, NULL, NULL))
++        g_warning ("Could not close warm fingerprint device after resume");
++      priv->current_action = ACTION_NONE;
++      priv->warm_closed_for_sleep = TRUE;
++    }
 +
 +  if (priv->keep_warm && priv->warm_closed_for_sleep)
 +    {
 +      priv->warm_closed_for_sleep = FALSE;
 +      priv->current_action = ACTION_OPEN;
++      g_setenv ("GDIX51C0_POST_RESUME", "1", TRUE);
 +      fp_device_open (priv->dev, NULL, warm_resume_open_cb, task);
 +      return;
 +    }
 +
-+  if (priv->keep_warm && fp_device_is_open (priv->dev))
-+    g_message ("Resuming active warm fingerprint action");
-+
    fp_device_resume (priv->dev, NULL, resume_cb, task);
  }
  
-@@ -992,10 +1226,13 @@ _fprint_device_client_vanished (GDBusConnection *connection,
+@@ -992,10 +1278,13 @@ _fprint_device_client_vanished (GDBusConnection *connection,
         * was already closing. */
        g_clear_pointer (&session, session_data_unref);
        session = session_data_get (priv);
@@ -318,7 +370,7 @@ index 4de4a10..b5f8ac6 100644
      }
    g_hash_table_remove (priv->clients, name);
  
-@@ -1108,6 +1345,8 @@ fprint_device_claim (FprintDBusDevice      *dbus_dev,
+@@ -1108,6 +1397,8 @@ fprint_device_claim (FprintDBusDevice      *dbus_dev,
        return TRUE;
      }
  
@@ -327,7 +379,7 @@ index 4de4a10..b5f8ac6 100644
    user = g_object_steal_qdata (G_OBJECT (invocation), quark_auth_user);
    g_assert (user);
    g_assert (g_str_equal (username, "") || g_str_equal (user, username));
-@@ -1120,6 +1359,20 @@ fprint_device_claim (FprintDBusDevice      *dbus_dev,
+@@ -1120,6 +1411,20 @@ fprint_device_claim (FprintDBusDevice      *dbus_dev,
  
    g_debug ("user '%s' claiming the device: %d", session->username, priv->id);
  
@@ -348,7 +400,7 @@ index 4de4a10..b5f8ac6 100644
    priv->current_action = ACTION_OPEN;
    fp_device_open (priv->dev, NULL, (GAsyncReadyCallback) dev_open_cb, rdev);
  
-@@ -1198,6 +1451,15 @@ fprint_device_release (FprintDBusDevice      *dbus_dev,
+@@ -1198,6 +1503,15 @@ fprint_device_release (FprintDBusDevice      *dbus_dev,
        return TRUE;
      }
  
@@ -364,7 +416,7 @@ index 4de4a10..b5f8ac6 100644
    session->invocation = g_object_ref (invocation);
  
    priv->current_action = ACTION_CLOSE;
-@@ -1535,6 +1797,65 @@ stoppable_action_stop (FprintDevice          *rdev,
+@@ -1535,6 +1849,65 @@ stoppable_action_stop (FprintDevice          *rdev,
      stoppable_action_completed (rdev);
  }
  
@@ -430,7 +482,7 @@ index 4de4a10..b5f8ac6 100644
  static void
  match_cb (FpDevice *device,
            FpPrint  *match,
-@@ -1552,6 +1873,9 @@ match_cb (FpDevice *device,
+@@ -1552,6 +1925,9 @@ match_cb (FpDevice *device,
    cancelled = g_cancellable_is_cancelled (priv->current_cancellable);
    matched = match != NULL && cancelled == FALSE;
  
@@ -440,7 +492,7 @@ index 4de4a10..b5f8ac6 100644
    report_verify_status (rdev, matched, error);
  }
  
-@@ -1584,6 +1908,7 @@ verify_cb (FpDevice *dev, GAsyncResult *res, void *user_data)
+@@ -1584,6 +1960,7 @@ verify_cb (FpDevice *dev, GAsyncResult *res, void *user_data)
    else
      {
        g_clear_object (&priv->verify_data);
@@ -448,7 +500,7 @@ index 4de4a10..b5f8ac6 100644
  
        if (error)
          {
-@@ -1629,6 +1954,7 @@ identify_cb (FpDevice *dev, GAsyncResult *res, void *user_data)
+@@ -1629,6 +2006,7 @@ identify_cb (FpDevice *dev, GAsyncResult *res, void *user_data)
    else
      {
        g_clear_pointer (&priv->identify_data, g_ptr_array_unref);
@@ -456,7 +508,7 @@ index 4de4a10..b5f8ac6 100644
  
        if (error)
          {
-@@ -1713,6 +2039,9 @@ fprint_device_verify_start (FprintDBusDevice      *dbus_dev,
+@@ -1713,6 +2091,9 @@ fprint_device_verify_start (FprintDBusDevice      *dbus_dev,
        g_debug ("start identification device %d", priv->id);
        priv->current_cancellable = g_cancellable_new ();
        priv->identify_data = g_ptr_array_ref (gallery);
@@ -466,7 +518,7 @@ index 4de4a10..b5f8ac6 100644
        fp_device_identify (priv->dev, gallery, priv->current_cancellable,
                            match_cb, rdev, NULL,
                            (GAsyncReadyCallback) identify_cb, rdev);
-@@ -1748,6 +2077,8 @@ fprint_device_verify_start (FprintDBusDevice      *dbus_dev,
+@@ -1748,6 +2129,8 @@ fprint_device_verify_start (FprintDBusDevice      *dbus_dev,
        priv->current_action = ACTION_VERIFY;
        priv->current_cancellable = g_cancellable_new ();
        priv->verify_data = g_object_ref (print);
@@ -476,38 +528,30 @@ index 4de4a10..b5f8ac6 100644
                          match_cb, rdev, NULL,
                          (GAsyncReadyCallback) verify_cb, rdev);
 diff --git a/src/fprintd.h b/src/fprintd.h
-index d414e68..82fb8cd 100644
+index d414e68..7c3ad04 100644
 --- a/src/fprintd.h
 +++ b/src/fprintd.h
-@@ -95,6 +95,9 @@ struct _FprintDevice
+@@ -95,6 +95,10 @@ struct _FprintDevice
  
  FprintDevice *fprint_device_new (FpDevice *dev);
  guint32 _fprint_device_get_id (FprintDevice *rdev);
 +gboolean fprint_device_keep_warm (FprintDevice *rdev);
 +gboolean fprint_device_warm_open_sync (FprintDevice *rdev,
 +                                       GError      **error);
++void fprint_device_warm_open_async (FprintDevice *rdev);
  
  void fprint_device_suspend (FprintDevice       *rdev,
                              GAsyncReadyCallback callback,
 diff --git a/src/manager.c b/src/manager.c
-index a3dae5d..aa0bb35 100644
+index a3dae5d..c05d1c1 100644
 --- a/src/manager.c
 +++ b/src/manager.c
-@@ -400,6 +400,18 @@ device_added_cb (FprintManager *manager, FpDevice *device, FpContext *context)
+@@ -400,6 +400,9 @@ device_added_cb (FprintManager *manager, FpDevice *device, FpContext *context)
    g_signal_connect (G_OBJECT (rdev), "notify::busy",
                      G_CALLBACK (fprint_manager_busy_notified), manager);
  
 +  if (fprint_device_keep_warm (rdev))
-+    {
-+      g_autoptr(GError) error = NULL;
-+
-+      if (!fprint_device_warm_open_sync (rdev, &error))
-+        g_warning ("Could not prewarm fingerprint device: %s",
-+                   error ? error->message : "unknown error");
-+      else
-+        g_message ("Prewarmed fingerprint device using driver %s",
-+                   fp_device_get_driver (device));
-+    }
++    fprint_device_warm_open_async (rdev);
 +
    path = get_device_path (rdev);
  

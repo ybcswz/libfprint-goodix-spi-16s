@@ -80,13 +80,19 @@ void gdix51c0_irq_drain (struct gpiod_line_request *irq_req,
                       struct gpiod_edge_event_buffer *event_buf);
 
 /*
- * Pulse the reset line high then low.  Opens a fresh request, drives
- * the pulse, then releases the request — exactly like Python's
- * CdevGPIO(...).write(1).write(0).close() sequence.  The release lets
- * the line go to its default state (INPUT/high-Z) so any external
- * pull-up can deassert reset.
+ * Open the reset line once per device session and keep it driven.  The
+ * pad has no usable bias (pinctrl-intel ignores the _CRS PullUp), so a
+ * released line floats — measured as ~1.2 kHz spurious edges on the IRQ
+ * line and sporadic "IRQ never went high" activations.  Hold it low
+ * (deasserted) between pulses instead.
  */
-gboolean gdix51c0_reset_pulse (struct gpiod_chip *chip, unsigned int offset, GError **error);
+struct gpiod_line_request *gdix51c0_reset_line_open (struct gpiod_chip *chip,
+                                                     unsigned int offset,
+                                                     GError **error);
+gboolean gdix51c0_reset_pulse (struct gpiod_line_request *req, unsigned int offset,
+                               GError **error);
+gboolean gdix51c0_reset_pulse_ms (struct gpiod_line_request *req, unsigned int offset,
+                                  guint assert_ms, GError **error);
 
 /*
  * Variant of payload checksum used for the get-mcu-state cmd 0xaf:

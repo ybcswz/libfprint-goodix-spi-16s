@@ -431,26 +431,22 @@ gdix51c0_irq_wait (struct gpiod_line_request *irq_req,
   return FALSE;
 }
 
-gboolean
-gdix51c0_reset_pulse (struct gpiod_chip *chip, unsigned int offset, GError **error)
+struct gpiod_line_request *
+gdix51c0_reset_line_open (struct gpiod_chip *chip, unsigned int offset,
+                          GError **error)
 {
-  if (!chip)
-    {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CLOSED,
-                          "gdix51c0: reset requested but gpio chip is closed");
-      return FALSE;
-    }
-  /* Mirror python: open the line as OUTPUT(0), write 1, sleep, write 0,
-   * sleep, then RELEASE the request entirely.  The release lets the
-   * kernel return the line to its default state (INPUT/high-Z), and
-   * the platform pull-up brings the MCU out of reset.  Reconfiguring
-   * an existing OUTPUT(0) request to INPUT is NOT equivalent — the
-   * kernel keeps remembering the OUTPUT-low intent on this platform. */
+  /* The reset pad is declared GpioIo(PullUp) in _CRS, but pinctrl-intel
+   * does not apply that bias to this pin (debugfs shows "input bias
+   * disabled").  Holding the line only for the pulse and releasing it
+   * therefore leaves it floating: measured on hardware, the pad drifts
+   * between levels and IRQ 321 shows ~1.2 kHz spurious edges, which is
+   * what produces the sporadic "IRQ never went high" activations.  Keep
+   * the request for the whole session and drive the idle level (low,
+   * deasserted) instead. */
   struct gpiod_line_settings  *settings = gpiod_line_settings_new ();
   struct gpiod_line_config    *cfg      = gpiod_line_config_new ();
   struct gpiod_request_config *req_cfg  = gpiod_request_config_new ();
   struct gpiod_line_request   *req      = NULL;
-  gboolean ok = FALSE;
 
   if (!settings || !cfg || !req_cfg)
     {
@@ -471,24 +467,42 @@ gdix51c0_reset_pulse (struct gpiod_chip *chip, unsigned int offset, GError **err
 
   req = gpiod_chip_request_lines (chip, req_cfg, cfg);
   if (!req)
-    {
-      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
-                   "gdix51c0: reset request line %u failed", offset);
-      goto out;
-    }
+    g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
+                 "gdix51c0: reset request line %u failed", offset);
 
-  gpiod_line_request_set_value (req, offset, GPIOD_LINE_VALUE_ACTIVE);
-  g_usleep (10000);
-  gpiod_line_request_set_value (req, offset, GPIOD_LINE_VALUE_INACTIVE);
-  g_usleep (10000);
-
-  ok = TRUE;
 out:
-  if (req)      gpiod_line_request_release (req);
   if (settings) gpiod_line_settings_free (settings);
   if (cfg)      gpiod_line_config_free (cfg);
   if (req_cfg)  gpiod_request_config_free (req_cfg);
-  return ok;
+  return req;
+}
+
+gboolean
+gdix51c0_reset_pulse (struct gpiod_line_request *req, unsigned int offset,
+                      GError **error)
+{
+  return gdix51c0_reset_pulse_ms (req, offset, 10, error);
+}
+
+gboolean
+gdix51c0_reset_pulse_ms (struct gpiod_line_request *req, unsigned int offset,
+                         guint assert_ms, GError **error)
+{
+  if (!req)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CLOSED,
+                          "gdix51c0: reset requested but reset line is closed");
+      return FALSE;
+    }
+
+  /* Reset is active-high on this platform: holding the line low keeps the
+   * MCU running (IRQ 321 idles quiet), driving it high asserts reset. */
+  gpiod_line_request_set_value (req, offset, GPIOD_LINE_VALUE_ACTIVE);
+  g_usleep ((gulong) assert_ms * 1000);
+  gpiod_line_request_set_value (req, offset, GPIOD_LINE_VALUE_INACTIVE);
+  g_usleep (10000);
+
+  return TRUE;
 }
 
 guint8
